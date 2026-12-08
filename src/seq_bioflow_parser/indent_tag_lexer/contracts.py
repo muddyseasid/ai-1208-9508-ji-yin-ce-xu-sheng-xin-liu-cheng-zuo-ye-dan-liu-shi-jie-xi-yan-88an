@@ -26,14 +26,14 @@ class LexFaultCode(str, Enum):
     LINE_TOO_LONG = "LINE_TOO_LONG"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LexerLimits:
     max_line_chars: int = 8192
     max_tool_args: int = 32
     max_tool_chars: int = 16384
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LexToken:
     kind: LexTokenKind
     indent: int

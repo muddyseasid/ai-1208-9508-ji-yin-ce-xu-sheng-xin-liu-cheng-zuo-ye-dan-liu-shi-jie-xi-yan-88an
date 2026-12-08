@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unicodedata
+from array import array
 
 from seq_bioflow_parser.utf8_barcode_decoder.contracts import (
     BarcodeLabelCheck,
@@ -58,7 +59,7 @@ class IncrementalUtf8BarcodeDecoder:
         start_char = self._emitted_chars
         start_byte = self._raw_bytes_fed
         chars: list[str] = []
-        byte_starts: list[int] = []
+        byte_starts: array[int] = array("i")
         faults: list[DecodeFault] = []
         bom_stripped_now = False
 
@@ -66,6 +67,29 @@ class IncrementalUtf8BarcodeDecoder:
         length = len(data)
         while idx < length:
             byte_val = data[idx]
+
+            # Fast path: a run of strict ASCII bytes (0x00-0x7F) outside BOM
+            # handling and with no multibyte sequence in progress decodes 1:1
+            # to characters with byte offsets equal to the running cursor. This
+            # covers essentially all runsheet content and avoids a Python
+            # method call per byte while producing identical spans/offsets.
+            if (
+                byte_val <= 0x7F
+                and not self._bom_stage_active
+                and self._expected_len == 0
+            ):
+                run_end = idx + 1
+                while run_end < length and data[run_end] <= 0x7F:
+                    run_end += 1
+                run = data[idx:run_end]
+                base_offset = self._raw_bytes_fed
+                chars.append(run.decode("ascii"))
+                byte_starts.extend(range(base_offset, base_offset + len(run)))
+                self._raw_bytes_fed += len(run)
+                self._emitted_chars += len(run)
+                idx = run_end
+                continue
+
             cur_offset = self._raw_bytes_fed
             self._raw_bytes_fed += 1
             idx += 1
@@ -94,7 +118,7 @@ class IncrementalUtf8BarcodeDecoder:
 
         return DecodedCharSpan(
             text="".join(chars),
-            char_byte_starts=tuple(byte_starts),
+            char_byte_starts=byte_starts,
             start_char_offset=start_char,
             end_char_offset=self._emitted_chars,
             start_byte_offset=start_byte,
@@ -107,7 +131,7 @@ class IncrementalUtf8BarcodeDecoder:
         start_char = self._emitted_chars
         start_byte = self._raw_bytes_fed
         chars: list[str] = []
-        byte_starts: list[int] = []
+        byte_starts: array[int] = array("i")
         faults: list[DecodeFault] = []
 
         if self._bom_stage_active:
@@ -136,7 +160,7 @@ class IncrementalUtf8BarcodeDecoder:
 
         return DecodedCharSpan(
             text="".join(chars),
-            char_byte_starts=tuple(byte_starts),
+            char_byte_starts=byte_starts,
             start_char_offset=start_char,
             end_char_offset=self._emitted_chars,
             start_byte_offset=start_byte,
@@ -156,7 +180,7 @@ class IncrementalUtf8BarcodeDecoder:
         ch: str,
         byte_offset: int,
         chars: list[str],
-        byte_starts: list[int],
+        byte_starts: "array[int]",
     ) -> None:
         chars.append(ch)
         byte_starts.append(byte_offset)
@@ -169,7 +193,7 @@ class IncrementalUtf8BarcodeDecoder:
         raw_hex: str,
         detail: str,
         chars: list[str],
-        byte_starts: list[int],
+        byte_starts: "array[int]",
         faults: list[DecodeFault],
     ) -> None:
         faults.append(
@@ -189,7 +213,7 @@ class IncrementalUtf8BarcodeDecoder:
         byte_val: int,
         byte_offset: int,
         chars: list[str],
-        byte_starts: list[int],
+        byte_starts: "array[int]",
         faults: list[DecodeFault],
     ) -> None:
         if self._expected_len == 0:
@@ -241,7 +265,7 @@ class IncrementalUtf8BarcodeDecoder:
         byte_val: int,
         byte_offset: int,
         chars: list[str],
-        byte_starts: list[int],
+        byte_starts: "array[int]",
         faults: list[DecodeFault],
     ) -> None:
         if byte_val <= 0x7F:

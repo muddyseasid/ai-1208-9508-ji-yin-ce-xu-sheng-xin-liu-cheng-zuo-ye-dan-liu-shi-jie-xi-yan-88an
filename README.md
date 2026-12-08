@@ -51,7 +51,8 @@ docker compose down --remove-orphans
 - `src/seq_bioflow_parser/utf8_barcode_decoder/`：跨块 UTF-8 样本注释、BOM 与非法字节恢复解码
 - `src/seq_bioflow_parser/indent_tag_lexer/`：缩进层级、键值与 `@tool(...)` 标签增量词法扫描器
 - `src/seq_bioflow_parser/bio_pipeline_fsm/`：生信阶段状态机、嵌套深度保护与非法跳转拦截
-- `src/seq_bioflow_parser/contamination_shield/`：双端 Index 条形码碰撞、样本污染率与参考基因组版本校验
+- `src/seq_bioflow_parser/contamination_shield/`：双端 Index 条形码端方向（相等/反向互补）碰撞、样本污染率与参考基因组版本校验，含 O(1) 按泳道端索引
+- `src/seq_bioflow_parser/batch_admission_scheduler/`：并发批次准入裁决，按冲突风险与等待代价裁定只报齐一端的先到批次与排队批次的放行顺序，封单隔离缺端样本
 - `src/seq_bioflow_parser/job_commit_arbiter/`：质控摘要早吐与高风险步骤核准原子提交裁决
 - `src/seq_bioflow_parser/tainted_step_jail/`：污染样本、残缺缩进块与非法参数的隔离续流
 - `src/seq_bioflow_parser/runsheet_wal_catalog/`：SQLite WAL 检查点、参考库版本与幂等任务表

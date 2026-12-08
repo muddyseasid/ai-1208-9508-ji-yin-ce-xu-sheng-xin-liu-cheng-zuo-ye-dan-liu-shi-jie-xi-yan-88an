@@ -12,6 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from seq_bioflow_parser.coordinator import BioflowRunsheetEngine
+from seq_bioflow_parser.contamination_shield.barcode_orientation import (
+    IndexedBarcode,
+    LaneBarcodeIndex,
+)
+from seq_bioflow_parser.contamination_shield.service import dual_index_distance
 from seq_bioflow_parser.flowcell_stream_gate import StaleSessionVersionError
 from seq_bioflow_parser.http_api import create_http_server
 
@@ -23,16 +28,55 @@ def _default_data_dir() -> str:
 
 
 def _encode_index(num: int, length: int = 8) -> str:
-    """Deterministic DNA barcode with >=2 Hamming distance between consecutive indices."""
-    # Map index integer through a simple parity-spread base-4 code to guarantee distance >= 2.
+    """Deterministic unique 8-mer DNA barcode from a full base-4 expansion."""
+    if num < 0 or num >= (4**length):
+        raise ValueError(f"barcode index {num} out of range for length {length}")
     digits = []
     val = num
-    for _ in range(length - 1):
+    for _ in range(length):
         digits.append(val & 3)
         val >>= 2
-    parity = sum(digits) & 3
-    digits.append(parity)
     return "".join(DNA_BASES[d] for d in digits)
+
+
+class _SyntheticBarcodeAllocator:
+    """Per-lane allocator yielding admission-rule-safe synthetic dual indexes.
+
+    Every emitted pair is verified against the production end-orientation
+    collision index (exact equality or reverse complement across any end) and
+    the minimum Hamming margin, so synthetic benchmark/fuzz batches are
+    guaranteed admissible while remaining fully deterministic.
+    """
+
+    def __init__(self) -> None:
+        # Built on the production admission rule so synthetic batches are
+        # guaranteed collision-free while remaining fully deterministic.
+        self._index = LaneBarcodeIndex()
+        self._dual_distance = dual_index_distance
+        self._next_num: dict[int, int] = {}
+        # Lane -> list of already-admitted (i7, i5) pairs, kept so the Hamming
+        # margin check stays linear in the per-lane sample count.
+        self._lane_pairs: dict[int, list[tuple[str, str]]] = {}
+
+    def allocate(self, lane: int, sample_id: str, run_id: str = "SYNTH") -> tuple[str, str]:
+        cursor = self._next_num.get(lane, 1)
+        pairs = self._lane_pairs.setdefault(lane, [])
+        while True:
+            i7 = _encode_index(cursor)
+            i5 = _encode_index(cursor + 1)
+            cursor += 2
+            if self._index.probe(lane, i7, i5) is not None:
+                continue
+            if any(self._dual_distance(i7, i5, old_i7, old_i5) < 2 for old_i7, old_i5 in pairs):
+                continue
+            self._index.add(
+                IndexedBarcode(
+                    run_id=run_id, lane=lane, sample_id=sample_id, i7_index=i7, i5_index=i5
+                )
+            )
+            pairs.append((i7, i5))
+            self._next_num[lane] = cursor
+            return i7, i5
 
 
 def build_demo_runsheet() -> bytes:
@@ -167,7 +211,7 @@ def run_bench(items: int, data_dir: str) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="bioflow_bench_") as tmp_dir:
         engine = BioflowRunsheetEngine(Path(tmp_dir))
         try:
-            blocks: list[bytes] = [
+            full_blocks: list[bytes] = [
                 (
                     "---step: bench_header\n"
                     "stage: header\n"
@@ -175,10 +219,12 @@ def run_bench(items: int, data_dir: str) -> dict[str, Any]:
                     "ref_genome: GRCh38.p14\n"
                 ).encode("utf-8")
             ]
+            barcode_allocator = _SyntheticBarcodeAllocator()
             for idx in range(items):
                 lane = (idx % 8) + 1
-                i7 = _encode_index(idx * 2 + 1)
-                i5 = _encode_index(idx * 2 + 2)
+                i7, i5 = barcode_allocator.allocate(
+                    lane, f"SMP-{idx:05d}", run_id="FC-BENCH-01"
+                )
                 if idx % 3 == 0:
                     block = (
                         f"---step: qc_{idx}\n"
@@ -204,9 +250,13 @@ def run_bench(items: int, data_dir: str) -> dict[str, Any]:
                         "chimerism_pct: 1.1\n"
                         f"@bwa_mem(ref=\"GRCh38.p14\", sample=\"SMP-{idx:05d}\", threads=8)\n"
                     )
-                blocks.append(block.encode("utf-8"))
+                full_blocks.append(block.encode("utf-8"))
 
-            full_payload = b"".join(blocks)
+            full_payload = b"".join(full_blocks)
+            # The allocator only generates synthetic input data; release its
+            # private lane index before measurement so peak memory reflects the
+            # engine itself rather than the data-generation fixture.
+            del barcode_allocator
             tracemalloc.start()
             t0 = time.perf_counter()
 
@@ -261,6 +311,7 @@ def run_fuzz(seed: int, iterations: int, data_dir: str) -> dict[str, Any]:
             total_quarantined = 0
             total_decode_faults = 0
             total_committed = 0
+            fuzz_allocator = _SyntheticBarcodeAllocator()
 
             for it in range(iterations):
                 include_bom = rng.choice([True, False])
@@ -312,8 +363,9 @@ def run_fuzz(seed: int, iterations: int, data_dir: str) -> dict[str, Any]:
                     nest.append("  " * 11 + "leaf: 1")
                     parts.append(("\n".join(nest) + "\n").encode("utf-8"))
 
-                i7 = _encode_index(it * 2 + 10)
-                i5 = _encode_index(it * 2 + 11)
+                i7, i5 = fuzz_allocator.allocate(
+                    (it % 4) + 1, f"SMP-F{it:03d}", run_id=f"FC-FUZZ-{it:03d}"
+                )
                 parts.append(
                     (
                         f"---step: align_ok_{it}\n"

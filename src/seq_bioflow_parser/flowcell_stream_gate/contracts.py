@@ -62,7 +62,7 @@ class StreamSessionState(str, Enum):
     CLOSED = "CLOSED"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GatePolicyConfig:
     max_session_buffer_bytes: int = 65536
     max_total_buffer_bytes: int = 1048576
@@ -80,7 +80,7 @@ class GatePolicyConfig:
             raise ValueError("max_active_sessions must be positive")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StreamSessionSnapshot:
     session_id: str
     run_id: str

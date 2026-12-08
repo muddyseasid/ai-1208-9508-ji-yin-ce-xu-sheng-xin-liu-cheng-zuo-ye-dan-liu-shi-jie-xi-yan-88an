@@ -262,6 +262,9 @@ class FlowcellStreamGate:
         with self._lock:
             session = self._require_session(session_id)
             session.last_step_seq = max(session.last_step_seq, last_step_seq)
+            # Coalesced checkpoint write: the catalog flushes on a time
+            # throttle and close_session() forces the final resume cursor, so
+            # the per-step path avoids an immediate SQLite transaction.
             self._persist_checkpoint(session)
 
     def close_session(self, session_id: str) -> StreamSessionSnapshot:
@@ -272,6 +275,9 @@ class FlowcellStreamGate:
             if session.state == StreamSessionState.ACTIVE:
                 session.state = StreamSessionState.CLOSED
             self._persist_checkpoint(session)
+            # Force the coalesced final checkpoint (and any other dirty ones)
+            # onto disk so post-close checkpoint reads observe the end state.
+            self._catalog.flush_checkpoints()
             return session.snapshot()
 
     def _require_session(self, session_id: str) -> _ManagedSession:

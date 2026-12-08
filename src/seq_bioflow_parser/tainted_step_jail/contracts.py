@@ -9,12 +9,13 @@ class QuarantineCategory(str, Enum):
     SYNTAX_OR_TRUNCATION = "SYNTAX_OR_TRUNCATION"
     STAGE_VIOLATION = "STAGE_VIOLATION"
     CONTAMINATION_OR_BARCODE = "CONTAMINATION_OR_BARCODE"
+    BARCODE_END_MISSING = "BARCODE_END_MISSING"
     TOOL_POLICY = "TOOL_POLICY"
     VERSION_FENCED = "VERSION_FENCED"
     IDEMPOTENCY_CONFLICT = "IDEMPOTENCY_CONFLICT"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class QuarantineTicket:
     quarantine_id: str
     session_id: str
@@ -46,7 +47,7 @@ class QuarantineTicket:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SessionJailSummary:
     session_id: str
     total_quarantined: int

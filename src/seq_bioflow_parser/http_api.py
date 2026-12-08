@@ -33,6 +33,8 @@ ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/sessions/{session_id}/finish", "summary": "Flush EOF and commit session"},
     {"method": "GET", "path": "/api/v1/runsheets", "summary": "List committed executable runsheet steps"},
     {"method": "GET", "path": "/api/v1/quarantine", "summary": "List quarantined tainted steps"},
+    {"method": "POST", "path": "/api/v1/admission/batch", "summary": "Register and arbitrate a concurrent batch sample claim"},
+    {"method": "POST", "path": "/api/v1/admission/seal", "summary": "Seal admission window and isolate partial dual-index claims"},
 )
 
 
@@ -200,6 +202,22 @@ class BioflowRequestHandler(BaseHTTPRequestHandler):
                     finish_result = engine.finish_session(session_id=session_id)
                     self._send_json(HTTPStatus.OK, {"ok": True, **finish_result})
                     return
+
+            if path == "/api/v1/admission/batch":
+                result = engine.admit_batch(
+                    batch_id=str(body["batch_id"]),
+                    lane=int(body["lane"]),
+                    sample_id=str(body["sample_id"]),
+                    i7_index=str(body.get("i7_index", "") or ""),
+                    i5_index=str(body.get("i5_index", "") or ""),
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, **result.to_dict()})
+                return
+
+            if path == "/api/v1/admission/seal":
+                result = engine.seal_batch_admissions()
+                self._send_json(HTTPStatus.OK, {"ok": True, **result.to_dict()})
+                return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
         except KeyError as exc:

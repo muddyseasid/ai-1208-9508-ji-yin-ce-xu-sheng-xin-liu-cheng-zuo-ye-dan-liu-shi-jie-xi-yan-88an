@@ -70,10 +70,17 @@ params:
 ### 3.1 规则优先级（高 -> 低）
 
 1. `VERSION_MISMATCH`：会话绑定参考库已过期，或步骤声明的 `ref_genome` 与当前活跃版本不匹配。
-2. `BARCODE_COLLISION`：样本双端 Index（`i7_index` / `i5_index`）与同泳道或历史台账已占条形码的最小汉明距离低于阈值（默认 `min_hamming_distance = 2`）。
-3. `CONTAMINATION_EXCEEDED`：`contamination_rate > max_contamination_rate`（默认 `0.02`）、`chimerism_pct > max_chimerism_pct`（默认 `5.0`），或阴性对照样本 `NTC` 读段泄漏超标。
-4. `TOOL_POLICY_VIOLATION`：调用了未在当前参考库白名单注册的工具或参数非法。
-5. `PHRED_Q30_LOW`：高风险步骤测序质量 `phred_q30 < min_phred_q30`（默认 `85.0`）。
+2. `BARCODE_COLLISION`：同泳道两个不同样本，任一端 Index（`i7_index` / `i5_index`）与对方任一端相等或互为反向互补（含 i7/i5 交叉相等）即禁止同时准入；同泳道历史台账已占条形码的最小汉明距离低于阈值（默认 `min_hamming_distance = 2`）同样拦截。
+3. `BARCODE_END_MISSING`：封单时双端 Index 执行样本（`align`/`variant_call`）缺少任一端条码，整样本进隔离。
+4. `CONTAMINATION_EXCEEDED`：`contamination_rate > max_contamination_rate`（默认 `0.02`）、`chimerism_pct > max_chimerism_pct`（默认 `5.0`），或阴性对照样本 `NTC` 读段泄漏超标。
+5. `TOOL_POLICY_VIOLATION`：调用了未在当前参考库白名单注册的工具或参数非法。
+6. `PHRED_Q30_LOW`：高风险步骤测序质量 `phred_q30 < min_phred_q30`（默认 `85.0`）。
+
+#### 3.1.1 端方向准入规则与并发批次裁决
+
+- **端方向冲突（同泳道互斥）**：对同泳道不同样本 A、B，若 `i7_A`、`i5_A` 中任一端等于 `i7_B`、`i5_B` 中任一端或其反向互补，则二者不得同时准入。该判定由按泳道分区的 O(1) 精确端索引 `LaneBarcodeIndex` 承担，索引同时保存原始端并在探测时计算反向互补。
+- **封单缺端隔离**：流式到达的批次可能先报齐一端、另一端尚未到达；缺端样本在封单（seal）前保持等待，封单时仍缺任一端即以 `BARCODE_END_MISSING` 进隔离。
+- **并发批次排产裁决**：`BatchAdmissionScheduler` 对等待中的样本按“冲突风险 + 等待代价”打分。存在具体条形码冲突的请求无论等待多久一律隔离；无冲突的缺端请求等待缺失端到达；完整且无冲突的请求按释放分数（等待时长、队列前方数量、被级联阻塞的后代数）公平放行。
 
 ### 3.2 分层提交策略
 
@@ -103,3 +110,5 @@ params:
 - `POST /api/v1/sessions/<session_id>/finish`：通知流结束，触发缓冲核准与原子提交。
 - `GET /api/v1/runsheets`：查询已核准落盘的可执行运行清单。
 - `GET /api/v1/quarantine`：查询被隔离的异常或污染步骤记录。
+- `POST /api/v1/admission/batch`：登记并发批次样本准入主张（可只报一端），按冲突风险与等待代价裁决放行/等待/隔离。
+- `POST /api/v1/admission/seal`：封单，释放完整无冲突的等待请求，并将仍缺任一端条码的样本隔离。

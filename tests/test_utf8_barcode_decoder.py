@@ -137,7 +137,7 @@ class TestUtf8BarcodeDecoder(unittest.TestCase):
         sp = dec.feed(raw)
         self.assertTrue(dec.bom_stripped)
         self.assertEqual(sp.text, "A\ufeffB")
-        self.assertEqual(sp.char_byte_starts, (3, 4, 7))
+        self.assertEqual(tuple(sp.char_byte_starts), (3, 4, 7))
 
 
 if __name__ == "__main__":

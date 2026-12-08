@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Sequence
 
 
 class DecodeFaultCode(str, Enum):
@@ -15,7 +16,7 @@ class DecodeFaultCode(str, Enum):
     EOF_TRUNCATED_SEQUENCE = "EOF_TRUNCATED_SEQUENCE"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecodeFault:
     code: DecodeFaultCode
     byte_offset: int
@@ -33,10 +34,12 @@ class DecodeFault:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecodedCharSpan:
     text: str
-    char_byte_starts: tuple[int, ...]
+    # Compact C-int array (4 bytes/entry) instead of a tuple of Python ints
+    # (~32 bytes/entry), keeping peak memory flat on large batches.
+    char_byte_starts: Sequence[int]
     start_char_offset: int
     end_char_offset: int
     start_byte_offset: int
@@ -46,7 +49,7 @@ class DecodedCharSpan:
 
     def byte_offset_for(self, local_char_index: int) -> int:
         if 0 <= local_char_index < len(self.char_byte_starts):
-            return self.char_byte_starts[local_char_index]
+            return int(self.char_byte_starts[local_char_index])
         return self.end_byte_offset
 
     def to_dict(self) -> dict[str, Any]:
@@ -62,7 +65,7 @@ class DecodedCharSpan:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BarcodeLabelCheck:
     normalized: str
     is_valid_dna: bool

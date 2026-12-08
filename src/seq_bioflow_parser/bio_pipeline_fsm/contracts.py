@@ -27,7 +27,7 @@ class FsmFaultCode(str, Enum):
     STEP_BUDGET_EXCEEDED = "STEP_BUDGET_EXCEEDED"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolInvocation:
     tool_name: str
     arguments: dict[str, Any]
@@ -43,7 +43,7 @@ class ToolInvocation:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PipelineStepFrame:
     step_seq: int
     step_name: str
@@ -69,7 +69,7 @@ class PipelineStepFrame:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StepFaultEvent:
     step_seq: int
     step_name: str
@@ -95,7 +95,7 @@ class StepFaultEvent:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FsmConfig:
     max_nesting_depth: int = 8
     max_tokens_per_step: int = 512

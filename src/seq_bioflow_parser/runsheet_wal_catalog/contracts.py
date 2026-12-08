@@ -37,7 +37,7 @@ class VersionNotFoundError(CatalogError):
     """Raised when a requested catalog revision does not exist."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CatalogPolicySnapshot:
     revision: int
     genome_version: str
@@ -69,7 +69,7 @@ class CatalogPolicySnapshot:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BarcodeRegistration:
     run_id: str
     lane: int
@@ -93,7 +93,7 @@ class BarcodeRegistration:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SessionCheckpointRecord:
     session_id: str
     run_id: str
@@ -117,7 +117,7 @@ class SessionCheckpointRecord:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CommittedStepRecord:
     idempotency_key: str
     session_id: str
@@ -150,7 +150,7 @@ class CommittedStepRecord:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class QuarantineLogRecord:
     quarantine_id: str
     session_id: str

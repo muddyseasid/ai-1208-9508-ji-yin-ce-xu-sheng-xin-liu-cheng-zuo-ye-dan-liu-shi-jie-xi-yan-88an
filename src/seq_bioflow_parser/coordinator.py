@@ -13,6 +13,10 @@ from seq_bioflow_parser.bio_pipeline_fsm import (
     PipelineStepFrame,
     StepFaultEvent,
 )
+from seq_bioflow_parser.batch_admission_scheduler import (
+    BatchAdmissionScheduler,
+    BatchArbitrationResult,
+)
 from seq_bioflow_parser.contamination_shield import ContaminationShield
 from seq_bioflow_parser.flowcell_stream_gate import (
     FlowcellStreamGate,
@@ -37,7 +41,7 @@ from seq_bioflow_parser.tainted_step_jail import QuarantineTicket, TaintedStepJa
 from seq_bioflow_parser.utf8_barcode_decoder import DecodeFault, IncrementalUtf8BarcodeDecoder
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FeedBatchResult:
     session_id: str
     bytes_ingested: int
@@ -128,9 +132,36 @@ class BioflowRunsheetEngine:
         self.shield = ContaminationShield(self.catalog)
         self.jail = TaintedStepJail(self.catalog)
         self.arbiter = JobCommitArbiter(self.catalog, self.shield, self.jail)
+        # Concurrent batch admission arbiter for partially-reported dual-index
+        # samples that arrive while later batches are already queued.
+        self.batch_scheduler = BatchAdmissionScheduler()
 
         self._lock = threading.RLock()
         self._runtimes: dict[str, _SessionRuntime] = {}
+
+    def admit_batch(
+        self,
+        batch_id: str,
+        lane: int,
+        sample_id: str,
+        i7_index: str,
+        i5_index: str,
+    ) -> BatchArbitrationResult:
+        """Register one sample claim and arbitrate the batch against the queue."""
+        with self._lock:
+            self.batch_scheduler.register(
+                batch_id=batch_id,
+                lane=lane,
+                sample_id=sample_id,
+                i7_index=i7_index,
+                i5_index=i5_index,
+            )
+            return self.batch_scheduler.arbitrate_batch(batch_id)
+
+    def seal_batch_admissions(self) -> BatchArbitrationResult:
+        """Seal the admission window; partial dual-index claims are isolated."""
+        with self._lock:
+            return self.batch_scheduler.seal_pending()
 
     def open_session(self, session_id: str, run_id: str) -> StreamSessionSnapshot:
         with self._lock:

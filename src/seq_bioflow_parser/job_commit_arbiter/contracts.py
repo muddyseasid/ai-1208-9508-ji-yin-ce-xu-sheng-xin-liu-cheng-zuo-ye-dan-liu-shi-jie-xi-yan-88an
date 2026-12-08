@@ -17,7 +17,7 @@ class ArbiterDisposition(str, Enum):
     FENCED_STALE = "FENCED_STALE"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EarlyEmitEvent:
     session_id: str
     run_id: str
@@ -47,7 +47,7 @@ class EarlyEmitEvent:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StepArbitrationOutcome:
     disposition: ArbiterDisposition
     step_seq: int
@@ -79,7 +79,7 @@ class StepArbitrationOutcome:
         return data
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SessionCommitReport:
     session_id: str
     run_id: str

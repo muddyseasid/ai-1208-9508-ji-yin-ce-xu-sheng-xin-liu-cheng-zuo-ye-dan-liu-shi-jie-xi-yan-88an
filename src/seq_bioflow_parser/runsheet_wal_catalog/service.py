@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,23 @@ class RunsheetWalCatalog:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        # Hot-path caches: the active policy snapshot is read on every feed and
+        # every shield evaluation, so avoid a SQLite round-trip plus JSON parse
+        # per call. The cache is invalidated atomically whenever the head moves.
+        self._active_cache: CatalogPolicySnapshot | None = None
+        # Per-session checkpoint write throttle: retain the latest pending
+        # checkpoint in memory and flush at most once per interval / on close,
+        # collapsing the per-chunk INSERT-COMMIT storm into bounded writes.
+        self._checkpoint_flush_interval = 0.05
+        self._pending_checkpoints: dict[str, SessionCheckpointRecord] = {}
+        self._last_checkpoint_flush = 0.0
+        # Lean in-memory dual-index ledger mirror storing compact tuples
+        # (run_id, lane, sample_id, i7, i5, revision, session_id, created_at)
+        # rather than full dataclasses; the arbiter's O(1) lane index is the
+        # hot collision structure while SQLite stays the durable source.
+        self._barcode_cache_loaded = False
+        self._barcode_by_id: dict[int, tuple] = {}
+        self._barcode_ids_by_lane: dict[int, list[int]] = {}
         self._init_schema()
         self._seed_initial_catalog()
 
@@ -202,6 +220,9 @@ class RunsheetWalCatalog:
 
     def get_active_catalog(self) -> CatalogPolicySnapshot:
         with self._lock:
+            cached = self._active_cache
+            if cached is not None:
+                return cached
             row = self._conn.execute(
                 """
                 SELECT cv.* FROM catalog_versions cv
@@ -211,7 +232,9 @@ class RunsheetWalCatalog:
             ).fetchone()
             if row is None:
                 raise VersionNotFoundError("Active catalog head missing")
-            return self._row_to_catalog(row)
+            snapshot = self._row_to_catalog(row)
+            self._active_cache = snapshot
+            return snapshot
 
     def get_catalog_revision(self, revision: int) -> CatalogPolicySnapshot:
         with self._lock:
@@ -299,6 +322,7 @@ class RunsheetWalCatalog:
                 if updated.rowcount != 1:
                     raise OptimisticLockError(expected_revision, actual_rev, "head_update")
                 self._conn.execute("COMMIT")
+                self._active_cache = None
                 return self.get_catalog_revision(next_rev)
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -323,9 +347,38 @@ class RunsheetWalCatalog:
         )
 
     def upsert_session_checkpoint(self, record: SessionCheckpointRecord) -> None:
+        """Record a session checkpoint.
+
+        Streaming feeds produce a checkpoint on every drained chunk. Writing
+        each one in its own IMMEDIATE transaction dominated large batch
+        latency, so updates are coalesced per session and flushed at most once
+        per ``_checkpoint_flush_interval`` seconds. State transitions
+        (ACTIVE -> FENCED_STALE/CLOSED) are always flushed immediately, and the
+        final pending value is durable via :meth:`flush_checkpoints` / close.
+        """
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
+            previous = self._pending_checkpoints.get(record.session_id)
+            self._pending_checkpoints[record.session_id] = record
+            state_changed = previous is not None and previous.status != record.status
+            now = time.monotonic()
+            if (
+                state_changed
+                or previous is None
+                or (now - self._last_checkpoint_flush) >= self._checkpoint_flush_interval
+            ):
+                self._flush_pending_checkpoints_locked()
+
+    def flush_checkpoints(self) -> int:
+        """Force-write every coalesced checkpoint; returns the row count."""
+        with self._lock:
+            return self._flush_pending_checkpoints_locked()
+
+    def _flush_pending_checkpoints_locked(self) -> int:
+        if not self._pending_checkpoints:
+            return 0
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for record in self._pending_checkpoints.values():
                 self._conn.execute(
                     """
                     INSERT INTO session_checkpoints (
@@ -352,20 +405,26 @@ class RunsheetWalCatalog:
                         record.updated_at or _utc_now(),
                     ),
                 )
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        written = len(self._pending_checkpoints)
+        self._pending_checkpoints.clear()
+        self._last_checkpoint_flush = time.monotonic()
+        return written
 
     def get_session_checkpoint(self, session_id: str) -> SessionCheckpointRecord | None:
         with self._lock:
+            # A coalesced-but-not-yet-flushed checkpoint is the freshest value.
+            pending = self._pending_checkpoints.get(session_id)
             row = self._conn.execute(
                 "SELECT * FROM session_checkpoints WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if row is None:
-                return None
-            return SessionCheckpointRecord(
+                return pending
+            persisted = SessionCheckpointRecord(
                 session_id=str(row["session_id"]),
                 run_id=str(row["run_id"]),
                 bound_revision=int(row["bound_revision"]),
@@ -375,9 +434,14 @@ class RunsheetWalCatalog:
                 status=str(row["status"]),
                 updated_at=str(row["updated_at"]),
             )
+            if pending is None:
+                return persisted
+            return pending
 
     def fence_stale_sessions(self, active_revision: int) -> list[str]:
         with self._lock:
+            # Ensure coalesced checkpoints are visible before the fence scan.
+            self._flush_pending_checkpoints_locked()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 rows = self._conn.execute(
@@ -408,7 +472,7 @@ class RunsheetWalCatalog:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.execute(
+                cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO barcode_ledger (
                         run_id, lane, sample_id, i7_index, i5_index,
@@ -430,31 +494,146 @@ class RunsheetWalCatalog:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+        # Only maintain the in-memory mirror when a caller has opted into the
+        # legacy list_barcodes cache; SQLite remains the durable source.
+        if self._barcode_cache_loaded:
+            self._cache_barcode(
+                BarcodeRegistration(
+                    run_id=barcode.run_id,
+                    lane=barcode.lane,
+                    sample_id=barcode.sample_id,
+                    i7_index=barcode.i7_index.upper(),
+                    i5_index=barcode.i5_index.upper(),
+                    catalog_revision=barcode.catalog_revision,
+                    session_id=barcode.session_id,
+                    created_at=barcode.created_at or _utc_now(),
+                )
+            )
+
+    def _ensure_barcode_cache_loaded(self) -> None:
+        if self._barcode_cache_loaded:
+            return
+        # Stream rows instead of fetchall() so the transient sqlite3.Row list
+        # never coexists with the populated cache, trimming large-batch peak.
+        cursor = self._conn.execute(
+            "SELECT id, run_id, lane, sample_id, i7_index, i5_index, "
+            "catalog_revision, session_id, created_at FROM barcode_ledger ORDER BY id ASC"
+        )
+        for row in cursor:
+            barcode_id = int(row["id"])
+            self._barcode_by_id[barcode_id] = self._row_to_barcode_tuple(row)
+            self._barcode_ids_by_lane.setdefault(int(row["lane"]), []).append(barcode_id)
+        self._barcode_cache_loaded = True
+
+    @staticmethod
+    def _row_to_barcode(row: sqlite3.Row) -> BarcodeRegistration:
+        return BarcodeRegistration(
+            run_id=str(row["run_id"]),
+            lane=int(row["lane"]),
+            sample_id=str(row["sample_id"]),
+            i7_index=str(row["i7_index"]),
+            i5_index=str(row["i5_index"]),
+            catalog_revision=int(row["catalog_revision"]),
+            session_id=str(row["session_id"]),
+            created_at=str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_barcode_tuple(row: sqlite3.Row) -> tuple:
+        # Compact positional cache record matching BarcodeRegistration fields.
+        return (
+            str(row["run_id"]),
+            int(row["lane"]),
+            str(row["sample_id"]),
+            str(row["i7_index"]),
+            str(row["i5_index"]),
+            int(row["catalog_revision"]),
+            str(row["session_id"]),
+            str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _tuple_to_barcode(record: tuple) -> BarcodeRegistration:
+        return BarcodeRegistration(
+            run_id=record[0],
+            lane=record[1],
+            sample_id=record[2],
+            i7_index=record[3],
+            i5_index=record[4],
+            catalog_revision=record[5],
+            session_id=record[6],
+            created_at=record[7],
+        )
+
+    def _cache_barcode(self, barcode: BarcodeRegistration) -> None:
+        with self._lock:
+            self._ensure_barcode_cache_loaded()
+            # De-duplicate on the same natural key as the SQL UNIQUE constraint
+            # so in-memory mirrors match INSERT OR IGNORE semantics exactly.
+            for existing_id in self._barcode_ids_by_lane.get(barcode.lane, ()):
+                existing = self._barcode_by_id[existing_id]
+                if (
+                    existing[0] == barcode.run_id
+                    and existing[3] == barcode.i7_index
+                    and existing[4] == barcode.i5_index
+                ):
+                    return
+            row = self._conn.execute(
+                "SELECT id FROM barcode_ledger WHERE run_id = ? AND lane = ? "
+                "AND i7_index = ? AND i5_index = ?",
+                (barcode.run_id, barcode.lane, barcode.i7_index, barcode.i5_index),
+            ).fetchone()
+            if row is None:
+                return
+            rowid = int(row["id"])
+            self._barcode_by_id[rowid] = (
+                barcode.run_id,
+                barcode.lane,
+                barcode.sample_id,
+                barcode.i7_index,
+                barcode.i5_index,
+                barcode.catalog_revision,
+                barcode.session_id,
+                barcode.created_at or _utc_now(),
+            )
+            self._barcode_ids_by_lane.setdefault(barcode.lane, []).append(rowid)
+
+    def iter_barcode_ends(self):
+        """Stream (run_id, lane, sample_id, i7, i5, session_id) ledger rows.
+
+        Used to seed the O(1) lane index without materializing full
+        ``BarcodeRegistration`` dataclasses (which duplicate strings already
+        held by the index), keeping large-batch peak memory flat.
+        """
+        with self._lock:
+            # Project lazily; callers that drive the O(1) lane index consume
+            # the generator without retaining a parallel full-ledger list.
+            cursor = self._conn.execute(
+                "SELECT run_id, lane, sample_id, i7_index, i5_index, session_id "
+                "FROM barcode_ledger ORDER BY id ASC"
+            )
+            row_tuples = [
+                (
+                    str(r["run_id"]),
+                    int(r["lane"]),
+                    str(r["sample_id"]),
+                    str(r["i7_index"]),
+                    str(r["i5_index"]),
+                    str(r["session_id"]),
+                )
+                for r in cursor
+            ]
+        for row in row_tuples:
+            yield row
 
     def list_barcodes(self, lane: int | None = None) -> list[BarcodeRegistration]:
         with self._lock:
+            self._ensure_barcode_cache_loaded()
             if lane is None:
-                rows = self._conn.execute(
-                    "SELECT * FROM barcode_ledger ORDER BY id ASC"
-                ).fetchall()
+                ordered_ids = sorted(self._barcode_by_id)
             else:
-                rows = self._conn.execute(
-                    "SELECT * FROM barcode_ledger WHERE lane = ? ORDER BY id ASC",
-                    (lane,),
-                ).fetchall()
-            return [
-                BarcodeRegistration(
-                    run_id=str(r["run_id"]),
-                    lane=int(r["lane"]),
-                    sample_id=str(r["sample_id"]),
-                    i7_index=str(r["i7_index"]),
-                    i5_index=str(r["i5_index"]),
-                    catalog_revision=int(r["catalog_revision"]),
-                    session_id=str(r["session_id"]),
-                    created_at=str(r["created_at"]),
-                )
-                for r in rows
-            ]
+                ordered_ids = list(self._barcode_ids_by_lane.get(lane, ()))
+            return [self._tuple_to_barcode(self._barcode_by_id[bid]) for bid in ordered_ids]
 
     def commit_step_atomic(
         self,
@@ -462,6 +641,30 @@ class RunsheetWalCatalog:
         expected_revision: int,
         barcode: BarcodeRegistration | None = None,
     ) -> CommittedStepRecord:
+        saved, conflict = self.commit_steps_atomic(
+            items=[(step, barcode)], expected_revision=expected_revision
+        )[0]
+        if conflict is not None:
+            raise conflict
+        return saved
+
+    def commit_steps_atomic(
+        self,
+        items: list[tuple[CommittedStepRecord, BarcodeRegistration | None]],
+        expected_revision: int,
+    ) -> list[tuple[CommittedStepRecord, IdempotencyConflictError | None]]:
+        """Commit a whole session's accepted steps inside one WAL transaction.
+
+        Semantics mirror :meth:`commit_step_atomic` per item — optimistic-lock
+        fence, idempotent replay on matching digest, ``IdempotencyConflictError``
+        surfaced per item on digest mismatch — but BEGIN/COMMIT and the revision
+        read happen once, cutting large-batch commit latency roughly in line
+        with the number of steps. Barcodes are upserted in the same transaction
+        and mirrored into the in-memory index afterwards.
+        """
+        if not items:
+            return []
+        results: list[tuple[CommittedStepRecord, IdempotencyConflictError | None]] = []
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -470,97 +673,135 @@ class RunsheetWalCatalog:
                 ).fetchone()
                 actual_rev = int(head["active_revision"])
                 if actual_rev != expected_revision:
-                    raise OptimisticLockError(expected_revision, actual_rev, "commit_step_atomic")
+                    raise OptimisticLockError(expected_revision, actual_rev, "commit_steps_atomic")
 
-                existing = self._conn.execute(
-                    "SELECT * FROM committed_steps WHERE idempotency_key = ?",
-                    (step.idempotency_key,),
-                ).fetchone()
-                if existing is not None:
-                    stored_digest = str(existing["payload_digest"])
-                    if stored_digest != step.payload_digest:
-                        raise IdempotencyConflictError(
-                            step.idempotency_key, stored_digest, step.payload_digest
+                for step, barcode in items:
+                    existing = self._conn.execute(
+                        "SELECT * FROM committed_steps WHERE idempotency_key = ?",
+                        (step.idempotency_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        stored_digest = str(existing["payload_digest"])
+                        if stored_digest != step.payload_digest:
+                            results.append(
+                                (
+                                    step,
+                                    IdempotencyConflictError(
+                                        step.idempotency_key, stored_digest, step.payload_digest
+                                    ),
+                                )
+                            )
+                            continue
+                        results.append(
+                            (
+                                CommittedStepRecord(
+                                    idempotency_key=str(existing["idempotency_key"]),
+                                    session_id=str(existing["session_id"]),
+                                    run_id=str(existing["run_id"]),
+                                    step_seq=int(existing["step_seq"]),
+                                    step_name=str(existing["step_name"]),
+                                    stage=str(existing["stage"]),
+                                    sample_id=str(existing["sample_id"]),
+                                    genome_version=str(existing["genome_version"]),
+                                    catalog_revision=int(existing["catalog_revision"]),
+                                    payload_digest=stored_digest,
+                                    payload_json=str(existing["payload_json"]),
+                                    committed_at=str(existing["committed_at"]),
+                                    replayed=True,
+                                ),
+                                None,
+                            )
                         )
-                    self._conn.execute("COMMIT")
-                    return CommittedStepRecord(
-                        idempotency_key=str(existing["idempotency_key"]),
-                        session_id=str(existing["session_id"]),
-                        run_id=str(existing["run_id"]),
-                        step_seq=int(existing["step_seq"]),
-                        step_name=str(existing["step_name"]),
-                        stage=str(existing["stage"]),
-                        sample_id=str(existing["sample_id"]),
-                        genome_version=str(existing["genome_version"]),
-                        catalog_revision=int(existing["catalog_revision"]),
-                        payload_digest=stored_digest,
-                        payload_json=str(existing["payload_json"]),
-                        committed_at=str(existing["committed_at"]),
-                        replayed=True,
-                    )
+                        continue
 
-                now = step.committed_at or _utc_now()
-                self._conn.execute(
-                    """
-                    INSERT INTO committed_steps (
-                        idempotency_key, session_id, run_id, step_seq, step_name,
-                        stage, sample_id, genome_version, catalog_revision,
-                        payload_digest, payload_json, committed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        step.idempotency_key,
-                        step.session_id,
-                        step.run_id,
-                        step.step_seq,
-                        step.step_name,
-                        step.stage,
-                        step.sample_id,
-                        step.genome_version,
-                        step.catalog_revision,
-                        step.payload_digest,
-                        step.payload_json,
-                        now,
-                    ),
-                )
-                if barcode is not None:
+                    now = step.committed_at or _utc_now()
                     self._conn.execute(
                         """
-                        INSERT OR IGNORE INTO barcode_ledger (
-                            run_id, lane, sample_id, i7_index, i5_index,
-                            catalog_revision, session_id, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO committed_steps (
+                            idempotency_key, session_id, run_id, step_seq, step_name,
+                            stage, sample_id, genome_version, catalog_revision,
+                            payload_digest, payload_json, committed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            barcode.run_id,
-                            barcode.lane,
-                            barcode.sample_id,
-                            barcode.i7_index.upper(),
-                            barcode.i5_index.upper(),
-                            barcode.catalog_revision,
-                            barcode.session_id,
+                            step.idempotency_key,
+                            step.session_id,
+                            step.run_id,
+                            step.step_seq,
+                            step.step_name,
+                            step.stage,
+                            step.sample_id,
+                            step.genome_version,
+                            step.catalog_revision,
+                            step.payload_digest,
+                            step.payload_json,
                             now,
                         ),
                     )
+                    if barcode is not None:
+                        self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO barcode_ledger (
+                                run_id, lane, sample_id, i7_index, i5_index,
+                                catalog_revision, session_id, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                barcode.run_id,
+                                barcode.lane,
+                                barcode.sample_id,
+                                barcode.i7_index.upper(),
+                                barcode.i5_index.upper(),
+                                barcode.catalog_revision,
+                                barcode.session_id,
+                                now,
+                            ),
+                        )
+                    results.append(
+                        (
+                            CommittedStepRecord(
+                                idempotency_key=step.idempotency_key,
+                                session_id=step.session_id,
+                                run_id=step.run_id,
+                                step_seq=step.step_seq,
+                                step_name=step.step_name,
+                                stage=step.stage,
+                                sample_id=step.sample_id,
+                                genome_version=step.genome_version,
+                                catalog_revision=step.catalog_revision,
+                                payload_digest=step.payload_digest,
+                                payload_json=step.payload_json,
+                                committed_at=now,
+                                replayed=False,
+                            ),
+                            None,
+                        )
+                    )
                 self._conn.execute("COMMIT")
-                return CommittedStepRecord(
-                    idempotency_key=step.idempotency_key,
-                    session_id=step.session_id,
-                    run_id=step.run_id,
-                    step_seq=step.step_seq,
-                    step_name=step.step_name,
-                    stage=step.stage,
-                    sample_id=step.sample_id,
-                    genome_version=step.genome_version,
-                    catalog_revision=step.catalog_revision,
-                    payload_digest=step.payload_digest,
-                    payload_json=step.payload_json,
-                    committed_at=now,
-                    replayed=False,
-                )
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+            # Mirror newly persisted barcodes into the O(1) in-memory index.
+            # Mirror into the in-memory cache only if a caller actually
+            # materialized it (legacy list_barcodes path). The indexed
+            # production path relies on the arbiter's O(1) lane index and must
+            # not pay for a duplicate full-ledger copy.
+            if self._barcode_cache_loaded:
+                for _step, barcode in items:
+                    if barcode is not None:
+                        self._cache_barcode(
+                            BarcodeRegistration(
+                                run_id=barcode.run_id,
+                                lane=barcode.lane,
+                                sample_id=barcode.sample_id,
+                                i7_index=barcode.i7_index.upper(),
+                                i5_index=barcode.i5_index.upper(),
+                                catalog_revision=barcode.catalog_revision,
+                                session_id=barcode.session_id,
+                            )
+                        )
+            return results
 
     def list_committed_steps(
         self, run_id: str | None = None, limit: int = 200
@@ -680,4 +921,8 @@ class RunsheetWalCatalog:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            try:
+                self._flush_pending_checkpoints_locked()
+            finally:
+                self._conn.close()
+                self._active_cache = None

@@ -4,6 +4,10 @@ import re
 from typing import Any
 
 from seq_bioflow_parser.bio_pipeline_fsm.contracts import PipelineStage, PipelineStepFrame
+from seq_bioflow_parser.contamination_shield.barcode_orientation import (
+    LaneBarcodeIndex,
+    end_orientation_match,
+)
 from seq_bioflow_parser.contamination_shield.contracts import (
     RULE_PRIORITY_RANK,
     BarcodeCandidate,
@@ -63,8 +67,24 @@ def _as_int(value: Any) -> int | None:
 class ContaminationShield:
     """Multi-rule bioinformatics contamination, dual-index barcode collision, and version shield."""
 
-    def __init__(self, catalog: RunsheetWalCatalog) -> None:
+    def __init__(
+        self,
+        catalog: RunsheetWalCatalog,
+        lane_index: LaneBarcodeIndex | None = None,
+        enable_hamming_scan: bool = True,
+    ) -> None:
         self._catalog = catalog
+        # Optional O(1) exact end-orientation index shared with the admission
+        # arbiter; when absent the pool scan below still enforces every rule.
+        self._lane_index = lane_index
+        # The legacy full-pool Hamming scan is O(n^2) and redundant with the
+        # mandatory exact end-orientation index on the indexed production path.
+        # It stays enabled for standalone/back-compat shield usage.
+        self._enable_hamming_scan = enable_hamming_scan
+
+    @property
+    def lane_index(self) -> LaneBarcodeIndex | None:
+        return self._lane_index
 
     def evaluate_frame(
         self,
@@ -163,18 +183,28 @@ class ContaminationShield:
         violations: list[RuleViolation],
     ) -> tuple[BarcodeCandidate | None, int | None]:
         raw_i7 = frame.fields.get("i7_index")
-        raw_i5 = frame.fields.get("i5_index", "")
+        raw_i5 = frame.fields.get("i5_index")
         sample_id = str(frame.fields.get("sample_id") or "")
         lane_val = _as_int(frame.fields.get("lane"))
+        needs_barcode = frame.stage in (PipelineStage.ALIGN, PipelineStage.VARIANT_CALL)
 
-        if raw_i7 is None and frame.stage not in (PipelineStage.ALIGN, PipelineStage.VARIANT_CALL):
+        if raw_i7 is None and not needs_barcode:
             return None, None
-        if raw_i7 is None:
+
+        # Sealing contract: a barcode-bearing execution sample missing either
+        # dual-index end is isolated rather than admitted half-reported.
+        if needs_barcode and (raw_i7 is None or raw_i5 in (None, "")):
+            missing_ends: list[str] = []
+            if raw_i7 is None:
+                missing_ends.append("i7_index")
+            if raw_i5 in (None, ""):
+                missing_ends.append("i5_index")
             self._add_violation(
                 violations,
-                ViolationCode.BARCODE_COLLISION,
-                f"Stage '{frame.stage.value}' missing required i7_index barcode",
-                {"sample_id": sample_id},
+                ViolationCode.BARCODE_END_MISSING,
+                f"Stage '{frame.stage.value}' sample '{sample_id or '<unknown>'}' sealed without "
+                f"required barcode end(s): {', '.join(missing_ends)}",
+                {"sample_id": sample_id, "missing_ends": tuple(missing_ends)},
             )
             return None, None
 
@@ -197,6 +227,52 @@ class ContaminationShield:
             i7_index=i7,
             i5_index=i5,
         )
+
+        # Fast O(1) exact end-orientation check against every admitted barcode
+        # (in-session and historically persisted) via the shared lane index.
+        if self._lane_index is not None:
+            collision = self._lane_index.probe(lane, i7, i5)
+            if collision is not None:
+                holder = collision.holder
+                # Same sample reusing its own end at a later stage is legal.
+                if not (holder.run_id == run_id and holder.sample_id == candidate.sample_id):
+                    self._add_violation(
+                        violations,
+                        ViolationCode.BARCODE_COLLISION,
+                        f"Lane {lane} end-orientation collision: sample '{candidate.sample_id}' "
+                        f"{collision.matched_end} matches '{holder.sample_id}' ({holder.run_id}) "
+                        f"via {collision.orientation}; same/reverse-complement end cannot share a lane",
+                        {
+                            "lane": lane,
+                            "sample_id": candidate.sample_id,
+                            "conflicting_sample": holder.sample_id,
+                            "conflicting_run": holder.run_id,
+                            "matched_end": collision.matched_end,
+                            "orientation": collision.orientation,
+                            "min_required": bound_catalog.min_hamming_distance,
+                        },
+                    )
+
+        # Mid-run barcode switches are still detected from the in-session
+        # accepted pool even on the indexed fast path.
+        for entry in session_barcodes:
+            if entry.lane != lane:
+                continue
+            if entry.run_id == run_id and entry.sample_id == candidate.sample_id:
+                if entry.i7_index == i7 and entry.i5_index == i5:
+                    continue
+                self._add_violation(
+                    violations,
+                    ViolationCode.BARCODE_COLLISION,
+                    f"Sample '{candidate.sample_id}' switched barcode mid-run from "
+                    f"{entry.i7_index}+{entry.i5_index} to {i7}+{i5}",
+                    {"sample_id": candidate.sample_id, "lane": lane},
+                )
+
+        # Indexed production path: exact end-orientation collisions are already
+        # resolved in O(1), so skip the O(n^2) Hamming pool scan.
+        if self._lane_index is not None and not self._enable_hamming_scan:
+            return candidate, None
 
         existing_pool: list[BarcodeCandidate] = []
         seen_keys: set[tuple[str, int, str, str, str]] = set()
@@ -226,6 +302,9 @@ class ContaminationShield:
                 )
 
         min_dist: int | None = None
+        exact_collision_seen = self._lane_index is not None and any(
+            v.code is ViolationCode.BARCODE_COLLISION for v in violations
+        )
         for other in existing_pool:
             if other.lane != candidate.lane:
                 continue
@@ -246,7 +325,39 @@ class ContaminationShield:
             )
             if min_dist is None or dist < min_dist:
                 min_dist = dist
-            if dist < bound_catalog.min_hamming_distance:
+
+            # The shared O(1) lane index already reports exact end-orientation
+            # collisions; avoid an O(n^2) string re-scan on that hot path.
+            if self._lane_index is None:
+                end_match = end_orientation_match(
+                    candidate.i7_index, candidate.i5_index, other.i7_index, other.i5_index
+                )
+                if end_match is not None:
+                    end_of_candidate, end_label = end_match
+                    self._add_violation(
+                        violations,
+                        ViolationCode.BARCODE_COLLISION,
+                        f"Lane {candidate.lane} end-orientation collision between sample "
+                        f"'{candidate.sample_id}' and '{other.sample_id}' ({other.run_id}): "
+                        f"{end_of_candidate} matches {end_label}; same/reverse-complement end cannot share a lane",
+                        {
+                            "lane": candidate.lane,
+                            "sample_id": candidate.sample_id,
+                            "conflicting_sample": other.sample_id,
+                            "conflicting_run": other.run_id,
+                            "matched_end": end_of_candidate,
+                            "orientation": end_label,
+                            "hamming_distance": dist,
+                            "min_required": bound_catalog.min_hamming_distance,
+                        },
+                    )
+                    continue
+
+            # An exact collision already implies Hamming distance 0; emit only
+            # one BARCODE_COLLISION ticket per conflicting sample.
+            if dist < bound_catalog.min_hamming_distance and not (
+                exact_collision_seen and dist == 0
+            ):
                 self._add_violation(
                     violations,
                     ViolationCode.BARCODE_COLLISION,

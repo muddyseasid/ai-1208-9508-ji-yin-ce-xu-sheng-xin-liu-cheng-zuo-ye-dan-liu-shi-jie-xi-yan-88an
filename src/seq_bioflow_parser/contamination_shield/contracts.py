@@ -8,6 +8,7 @@ from typing import Any
 class ViolationCode(str, Enum):
     VERSION_MISMATCH = "VERSION_MISMATCH"
     BARCODE_COLLISION = "BARCODE_COLLISION"
+    BARCODE_END_MISSING = "BARCODE_END_MISSING"
     CONTAMINATION_EXCEEDED = "CONTAMINATION_EXCEEDED"
     TOOL_POLICY_VIOLATION = "TOOL_POLICY_VIOLATION"
     PHRED_Q30_LOW = "PHRED_Q30_LOW"
@@ -16,13 +17,14 @@ class ViolationCode(str, Enum):
 RULE_PRIORITY_RANK: dict[ViolationCode, int] = {
     ViolationCode.VERSION_MISMATCH: 100,
     ViolationCode.BARCODE_COLLISION: 90,
+    ViolationCode.BARCODE_END_MISSING: 85,
     ViolationCode.CONTAMINATION_EXCEEDED: 80,
     ViolationCode.TOOL_POLICY_VIOLATION: 70,
     ViolationCode.PHRED_Q30_LOW: 60,
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RuleViolation:
     code: ViolationCode
     priority: int
@@ -38,7 +40,7 @@ class RuleViolation:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BarcodeCandidate:
     run_id: str
     lane: int
@@ -56,7 +58,7 @@ class BarcodeCandidate:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ShieldVerdict:
     allowed: bool
     primary_reason: ViolationCode | None

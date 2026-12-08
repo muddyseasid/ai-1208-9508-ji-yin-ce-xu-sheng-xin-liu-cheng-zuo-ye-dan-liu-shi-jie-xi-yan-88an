@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "seq_bioflow_parser"
+
+[project]
+name = "seq-bioflow-parser"
+version = "1.0.0"
+description = "Incremental sequencing bioinformatics runsheet stream parser with barcode contamination early interception and reference genome version locking."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.unittest]
+start_dir = "tests"
+pattern = "test_*.py"

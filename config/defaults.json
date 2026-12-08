@@ -1,0 +1,36 @@
+{
+  "default_catalog": {
+    "genome_version": "GRCh38.p14",
+    "index_checksum": "sha256:grch38p14-bwa2-2026a",
+    "min_hamming_distance": 2,
+    "max_contamination_rate": 0.02,
+    "max_chimerism_pct": 5.0,
+    "min_phred_q30": 85.0,
+    "ntc_max_reads": 500,
+    "allowed_tools": [
+      "fastqc_summary",
+      "lane_telemetry",
+      "adapter_trim",
+      "bwa_mem",
+      "minimap2_align",
+      "gatk_haplotype",
+      "annovar_annotate",
+      "flowcell_launch"
+    ],
+    "readonly_tools": [
+      "fastqc_summary",
+      "lane_telemetry"
+    ]
+  },
+  "stream_gate": {
+    "max_session_buffer_bytes": 65536,
+    "max_total_buffer_bytes": 1048576,
+    "compact_threshold_bytes": 8192,
+    "max_active_sessions": 128
+  },
+  "parser_limits": {
+    "max_nesting_depth": 8,
+    "max_step_bytes": 32768,
+    "max_tool_args": 32
+  }
+}
